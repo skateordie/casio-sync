@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"><title>Serial Diagnostic</title>
+<style>
+body { font-family: monospace; font-size: 13px; background: #1a1a2e; color: #e0e0e0; padding: 20px; }
+button { font-family: inherit; padding: 8px 16px; margin: 4px; cursor: pointer; background: #0f3460; border: 1px solid #2a2a4a; color: #e0e0e0; border-radius: 4px; }
+button:hover { border-color: #a0a0a0; }
+select, input { font-family: inherit; padding: 4px 8px; background: #0a0a1a; border: 1px solid #2a2a4a; color: #e0e0e0; }
+#log { background: #0a0a1a; border: 1px solid #2a2a4a; padding: 10px; height: 550px; overflow-y: auto; white-space: pre; line-height: 1.4; }
+.rx { color: #4ecca3; }
+.tx { color: #e94560; }
+.info { color: #a0a0a0; }
+.warn { color: #f0a500; }
+.err { color: #ff4444; }
+</style>
+</head>
+<body>
+<h2>Serial Diagnostic Tool</h2>
+<div>
+  Stop bits: <select id="stopBits"><option value="1">1</option><option value="2" selected>2</option></select>
+  Baud: <select id="baud"><option value="4800">4800</option><option value="9600" selected>9600</option><option value="19200">19200</option></select>
+  Buffer: <select id="bufSz"><option value="256">256</option><option value="1024">1024</option><option value="4096" selected>4096</option><option value="16384">16384</option></select>
+</div>
+<div style="margin-top:8px">
+  <button onclick="doConnect()">1. Connect</button>
+  <button onclick="doSignals()">2. Signals</button>
+  <button onclick="doReadTest()">3. Read 10s</button>
+  <button onclick="doWriteRead()">4. Write+Read</button>
+  <button onclick="doLoopback()">5. Loopback</button>
+  <button onclick="doClose()">Close</button>
+  <button onclick="logEl.textContent=''">Clear</button>
+</div>
+<div id="log"></div>
+
+<script>
+const logEl = document.getElementById('log');
+let t0 = performance.now();
+
+function log(msg, cls = 'info') {
+  const dt = (performance.now() - t0).toFixed(1);
+  const line = document.createElement('span');
+  line.className = cls;
+  line.textContent = `[${dt}ms] ${msg}\n`;
+  logEl.appendChild(line);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+let port = null;
+let reader = null;
+let writer = null;
+let rxLog = []; // {byte, time}
+let readLoopRunning = false;
+
+async function doConnect() {
+  if (port) { log('Already connected. Close first.', 'warn'); return; }
+
+  const stopBits = parseInt(document.getElementById('stopBits').value);
+  const baudRate = parseInt(document.getElementById('baud').value);
+  const bufferSize = parseInt(document.getElementById('bufSz').value);
+
+  try {
+    port = await navigator.serial.requestPort();
+    log(`Port selected`);
+
+    const config = { baudRate, dataBits: 8, stopBits, parity: 'none', flowControl: 'none', bufferSize };
+    log(`Opening with: baud=${baudRate} dataBits=8 stopBits=${stopBits} parity=none flow=none buf=${bufferSize}`);
+    await port.open(config);
+    log('Port opened successfully');
+
+    writer = port.writable.getWriter();
+    log('Writer ready');
+
+    // Check signals
+    const sig = await port.getSignals();
+    log(`Signals: CTS=${sig.clearToSend} DSR=${sig.dataSetReady} DCD=${sig.dataCarrierDetect} RI=${sig.ringIndicator}`);
+
+    // Start reader
+    rxLog = [];
+    startReader();
+
+    // Check if readable stream has any issues
+    log(`port.readable.locked=${port.readable.locked}`);
+
+  } catch (e) {
+    log(`Connect error: ${e.message}`, 'err');
+    port = null;
+  }
+}
+
+function startReader() {
+  reader = port.readable.getReader();
+  readLoopRunning = true;
+  log('Reader started');
+
+  (async () => {
+    let n = 0;
+    try {
+      while (readLoopRunning) {
+        n++;
+        const before = performance.now();
+        const { value, done } = await reader.read();
+        const after = performance.now();
+        const wait = (after - before).toFixed(1);
+
+        if (done) { log(`read #${n}: DONE after ${wait}ms`, 'warn'); break; }
+
+        if (value && value.length > 0) {
+          const hex = Array.from(value).map(b => b.toString(16).padStart(2, '0')).join(' ');
+          log(`read #${n}: ${value.length} bytes after ${wait}ms: ${hex}`, 'rx');
+          for (const b of value) rxLog.push({ byte: b, time: performance.now() });
+        } else {
+          log(`read #${n}: empty after ${wait}ms`, 'warn');
+        }
+      }
+    } catch (e) {
+      if (readLoopRunning) log(`Read error: ${e.message}`, 'err');
+    }
+    log('Read loop exited');
+  })();
+}
+
+async function doSignals() {
+  if (!port) { log('Not connected', 'err'); return; }
+  const sig = await port.getSignals();
+  log(`Signals: CTS=${sig.clearToSend} DSR=${sig.dataSetReady} DCD=${sig.dataCarrierDetect} RI=${sig.ringIndicator}`);
+
+  // Also try setting signals
+  try {
+    await port.setSignals({ dataTerminalReady: true, requestToSend: true });
+    log('Set DTR=true RTS=true');
+    const sig2 = await port.getSignals();
+    log(`After set: CTS=${sig2.clearToSend} DSR=${sig2.dataSetReady} DCD=${sig2.dataCarrierDetect} RI=${sig2.ringIndicator}`);
+  } catch (e) {
+    log(`setSignals error: ${e.message}`, 'err');
+  }
+}
+
+async function doReadTest() {
+  if (!port) { log('Not connected', 'err'); return; }
+  log('=== PASSIVE READ TEST (10s) - put device in PCSync mode ===', 'warn');
+  const start = rxLog.length;
+
+  // Also poll signals during the test
+  for (let i = 0; i < 10; i++) {
+    await new Promise(r => setTimeout(r, 1000));
+    const count = rxLog.length - start;
+    const sig = await port.getSignals();
+    log(`  ${i+1}s: ${count} bytes, CTS=${sig.clearToSend} DSR=${sig.dataSetReady} DCD=${sig.dataCarrierDetect}`, count > 0 ? 'rx' : 'info');
+  }
+
+  log(`=== READ TEST DONE: ${rxLog.length - start} bytes ===`, 'warn');
+}
+
+async function doWriteRead() {
+  if (!port) { log('Not connected', 'err'); return; }
+  log('=== WRITE+READ TEST ===', 'warn');
+  log('Device should be in PCSync mode for this test', 'warn');
+
+  const startIdx = rxLog.length;
+
+  // Test 1: Single BD
+  log('Sending 1x BD...', 'tx');
+  await writer.write(new Uint8Array([0xBD]));
+  await new Promise(r => setTimeout(r, 1000));
+  log(`  After 1s: ${rxLog.length - startIdx} new bytes`);
+
+  // Test 2: BD burst (10 bytes rapidly)
+  const idx2 = rxLog.length;
+  log('Sending 10x BD rapidly...', 'tx');
+  for (let i = 0; i < 10; i++) {
+    await writer.write(new Uint8Array([0xBD]));
+  }
+  await new Promise(r => setTimeout(r, 1000));
+  log(`  After 1s: ${rxLog.length - idx2} new bytes`);
+
+  // Test 3: Full FullSync command
+  const idx3 = rxLog.length;
+  log('Sending FullSync command (BD EA 12 05 17)...', 'tx');
+  await writer.write(new Uint8Array([0xBD, 0xEA, 0x12, 0x05, 0x17]));
+  await new Promise(r => setTimeout(r, 2000));
+  log(`  After 2s: ${rxLog.length - idx3} new bytes`);
+
+  if (rxLog.length > startIdx) {
+    const all = rxLog.slice(startIdx);
+    const hex = all.map(r => r.byte.toString(16).padStart(2, '0')).join(' ');
+    log(`All received: ${hex}`, 'rx');
+  }
+
+  log(`=== WRITE+READ DONE: ${rxLog.length - startIdx} total bytes ===`, 'warn');
+}
+
+async function doLoopback() {
+  if (!port) { log('Not connected', 'err'); return; }
+  log('=== LOOPBACK TEST ===', 'warn');
+  log('Short TX to RX pins together (pins 2+3 on DB9) for this test', 'warn');
+  log('If no loopback cable, just checks if write succeeds', 'warn');
+
+  const startIdx = rxLog.length;
+  const testBytes = new Uint8Array([0xAA, 0x55, 0xFF, 0x00, 0x42]);
+
+  log(`Sending ${testBytes.length} test bytes: ${Array.from(testBytes).map(b => b.toString(16).padStart(2, '0')).join(' ')}`, 'tx');
+  await writer.write(testBytes);
+
+  await new Promise(r => setTimeout(r, 500));
+  const received = rxLog.length - startIdx;
+
+  if (received > 0) {
+    const hex = rxLog.slice(startIdx).map(r => r.byte.toString(16).padStart(2, '0')).join(' ');
+    log(`Loopback received ${received} bytes: ${hex}`, 'rx');
+  } else {
+    log(`No loopback data (expected if TX/RX not shorted)`, 'info');
+  }
+
+  log('=== LOOPBACK DONE ===', 'warn');
+}
+
+async function doClose() {
+  readLoopRunning = false;
+  try {
+    if (reader) { await reader.cancel(); reader.releaseLock(); reader = null; }
+    if (writer) { await writer.close(); writer = null; }
+    if (port) { await port.close(); port = null; }
+    log('Port closed');
+  } catch (e) {
+    log(`Close error: ${e.message}`, 'err');
+  }
+}
+</script>
+</body>
+</html>
